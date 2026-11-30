@@ -13,7 +13,7 @@ spec:
     spec:
       containers:
         - name: consumer
-          image: elad1122/queue-consumer:latest
+          image: elad1122/queue-consumer:v1.0
           env:
             - name: AMQP_URL
               valueFrom:
