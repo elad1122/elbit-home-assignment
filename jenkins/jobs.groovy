@@ -1,4 +1,4 @@
-def repo   = 'https://github.com/elad1122/elbit-devops-assignment.git'
+def repo   = 'https://github.com/elad1122/elbit-home-assignment.git'
 def gitBranch = '*/main'
 
 def jobs = [
