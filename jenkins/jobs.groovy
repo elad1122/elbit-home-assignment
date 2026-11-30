@@ -1,5 +1,5 @@
 def repo   = 'https://github.com/elad1122/elbit-devops-assignment.git'
-def branch = '*/main'
+def gitBranch = '*/main'
 
 def jobs = [
     [name: '1-build-flask-app',  script: 'jenkins/Jenkinsfile.app',
@@ -25,7 +25,7 @@ jobs.each { j ->
                 scm {
                     git {
                         remote { url(repo) }
-                        branch(branch)
+                        branch(gitBranch)
                     }
                 }
                 scriptPath(j.script)
