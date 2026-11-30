@@ -1,0 +1,20 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: consumer-scaler
+spec:
+  scaleTargetRef:
+    name: consumer
+  minReplicaCount: 0      # scale to zero when the queue is empty
+  maxReplicaCount: 10
+  pollingInterval: 5      # check the queue every 5s
+  cooldownPeriod: 30      # wait 30s of empty queue before going to 0
+  triggers:
+    - type: rabbitmq
+      metadata:
+        protocol: amqp
+        queueName: tasks
+        mode: QueueLength
+        value: "5"        # 1 pod per 5 waiting messages
+      authenticationRef:
+        name: rabbitmq-auth

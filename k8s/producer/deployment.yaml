@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: producer
+  labels: { app: producer }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: producer }
+  template:
+    metadata:
+      labels: { app: producer }
+    spec:
+      containers:
+        - name: producer
+          image: elad1122/queue-producer:v1.0
+          ports:
+            - containerPort: 5000
+          env:
+            - name: AMQP_URL
+              valueFrom:
+                secretKeyRef: { name: rabbitmq-secret, key: host }
+            - name: QUEUE_NAME
+              value: tasks
+          readinessProbe:
+            httpGet: { path: /health, port: 5000 }
+            initialDelaySeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }   # CPU request is required for the CPU trigger
+            limits:   { cpu: 500m, memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: producer
+spec:
+  selector: { app: producer }
+  ports:
+    - port: 5000
+      targetPort: 5000

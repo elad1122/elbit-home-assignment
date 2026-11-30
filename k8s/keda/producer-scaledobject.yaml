@@ -1,0 +1,19 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: producer-scaler
+spec:
+  scaleTargetRef:
+    name: producer
+  minReplicaCount: 1      # API must always be available
+  maxReplicaCount: 5
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 30   # faster scale-down for the demo
+  triggers:
+    - type: cpu
+      metricType: Utilization
+      metadata:
+        value: "50"       # scale up above 50% of the CPU request

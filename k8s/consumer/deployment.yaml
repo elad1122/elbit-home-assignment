@@ -1,0 +1,27 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer
+  labels: { app: consumer }
+spec:
+  replicas: 1          # KEDA takes over after the ScaledObject is applied
+  selector:
+    matchLabels: { app: consumer }
+  template:
+    metadata:
+      labels: { app: consumer }
+    spec:
+      containers:
+        - name: consumer
+          image: elad1122/queue-consumer:latest
+          env:
+            - name: AMQP_URL
+              valueFrom:
+                secretKeyRef: { name: rabbitmq-secret, key: host }
+            - name: QUEUE_NAME
+              value: tasks
+            - name: WORK_SECONDS
+              value: "2"
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits:   { cpu: 200m, memory: 128Mi }
