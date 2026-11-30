@@ -1,0 +1,80 @@
+pipeline {
+    agent any
+
+    environment {
+        APP_IMAGE   = 'elad1122/flask-app:latest'
+        NGINX_IMAGE = 'elad1122/nginx-proxy:latest'
+        NETWORK     = 'app-net'
+        PORT        = '8081'
+    }
+
+    stages {
+        stage('Cleanup old run') {
+            steps {
+                sh '''
+                    docker rm -f flask-app nginx-proxy 2>/dev/null || true
+                    docker network rm $NETWORK 2>/dev/null || true
+                '''
+            }
+        }
+
+        stage('Pull images') {
+            steps {
+                sh 'docker pull $APP_IMAGE && docker pull $NGINX_IMAGE'
+            }
+        }
+
+        stage('Run containers') {
+            steps {
+                sh '''
+                    docker network create $NETWORK
+
+                    # Flask: NO published port - reachable only through Nginx
+                    docker run -d --name flask-app --network $NETWORK \
+                      -v /var/run/docker.sock:/var/run/docker.sock $APP_IMAGE
+
+                    # Nginx: published ONLY on localhost of the Jenkins machine
+                    docker run -d --name nginx-proxy --network $NETWORK \
+                      -p 127.0.0.1:$PORT:80 $NGINX_IMAGE
+                '''
+            }
+        }
+
+        stage('Verify') {
+            steps {
+                sh '''
+                    for i in $(seq 1 10); do
+                      if RESPONSE=$(curl -sf http://127.0.0.1:$PORT/); then
+                        echo "Response: $RESPONSE"
+                        echo "$RESPONSE" | grep -q '"running_containers"' || { echo "Bad body"; exit 1; }
+                        echo "$RESPONSE" | grep -q '"source_ip"'          || { echo "No source IP"; exit 1; }
+                        echo "Verification passed"
+                        exit 0
+                      fi
+                      echo "Waiting for app... ($i/10)"
+                      sleep 2
+                    done
+                    echo "App did not respond"
+                    docker logs flask-app || true
+                    docker logs nginx-proxy || true
+                    exit 1
+                '''
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                if (!params.KEEP_RUNNING) {
+                    sh '''
+                        docker rm -f flask-app nginx-proxy || true
+                        docker network rm $NETWORK || true
+                    '''
+                } else {
+                    echo "Containers left running on http://127.0.0.1:${PORT}"
+                }
+            }
+        }
+    }
+}
