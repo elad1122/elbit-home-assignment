@@ -3,13 +3,21 @@ pipeline {
 
     environment {
         IMAGE = 'elad1122/nginx-proxy'
-        TAG   = "${BUILD_NUMBER}"
     }
 
     stages {
+        stage('Set tag') {
+            steps {
+                script {
+                    env.TAG = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
+                    echo "Image tag: ${env.TAG}"
+                }
+            }
+        }
+
         stage('Build') {
             steps {
-                sh 'docker build -t $IMAGE:$TAG -t $IMAGE:latest nginx/'
+                sh 'docker build -t $IMAGE:$TAG nginx/'
             }
         }
 
@@ -20,7 +28,6 @@ pipeline {
                     sh '''
                         echo "$DH_PASS" | docker login -u "$DH_USER" --password-stdin
                         docker push $IMAGE:$TAG
-                        docker push $IMAGE:latest
                     '''
                 }
             }

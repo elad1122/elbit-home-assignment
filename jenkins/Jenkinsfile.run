@@ -2,13 +2,25 @@ pipeline {
     agent any
 
     environment {
-        APP_IMAGE   = 'elad1122/flask-app:latest'
-        NGINX_IMAGE = 'elad1122/nginx-proxy:latest'
-        NETWORK     = 'app-net'
-        PORT        = '8081'
+        NETWORK = 'app-net'
+        PORT    = '8081'
     }
 
     stages {
+        stage('Resolve images') {
+            steps {
+                script {
+                    def tag = params.IMAGE_TAG?.trim()
+                    if (!tag) {
+                        tag = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
+                    }
+                    env.APP_IMAGE   = "elad1122/flask-app:${tag}"
+                    env.NGINX_IMAGE = "elad1122/nginx-proxy:${tag}"
+                    echo "Using ${env.APP_IMAGE} and ${env.NGINX_IMAGE}"
+                }
+            }
+        }
+
         stage('Cleanup old run') {
             steps {
                 sh '''
