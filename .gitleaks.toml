@@ -1,0 +1,26 @@
+title = "elbit-home-assignment secret scanning"
+
+# Start from the default gitleaks rule set (cloud keys, tokens, private keys, ...)
+[extend]
+useDefault = true
+
+# The default rules do not catch low-entropy passwords inside connection strings
+# or Kubernetes Secret manifests, which is exactly what leaked here before.
+[[rules]]
+id = "amqp-url-with-password"
+description = "AMQP connection string with an inline password"
+regex = '''amqps?://[^:\s/]+:([^@\s]+)@'''
+secretGroup = 1
+keywords = ["amqp://", "amqps://"]
+
+[[rules.allowlists]]
+description = "Shell placeholders such as ${RABBIT_PASS} are not secrets"
+regexTarget = "match"
+regexes = ['''amqps?://\$\{?\w+\}?:\$\{?\w+\}?@''']
+
+[[rules]]
+id = "rabbitmq-default-pass"
+description = "Hardcoded RabbitMQ default password"
+regex = '''RABBITMQ_DEFAULT_PASS\s*[:=]\s*["']?([^\s"'$]{4,})'''
+secretGroup = 1
+keywords = ["rabbitmq_default_pass"]

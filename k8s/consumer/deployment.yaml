@@ -4,7 +4,7 @@ metadata:
   name: consumer
   labels: { app: consumer }
 spec:
-  replicas: 1          # KEDA takes over after the ScaledObject is applied
+  # No "replicas" field: KEDA owns the replica count (0..10).
   selector:
     matchLabels: { app: consumer }
   template:
@@ -16,9 +16,12 @@ spec:
         runAsUser: 10001
         seccompProfile:
           type: RuntimeDefault
+      # On scale-down the consumer gets SIGTERM, finishes its current message
+      # (WORK_SECONDS) and closes the connection. 30s leaves plenty of margin.
+      terminationGracePeriodSeconds: 30
       containers:
         - name: consumer
-          image: elad1122/queue-consumer:1.0.0
+          image: elad1122/queue-consumer:1.1.0   # setup-cluster.sh can override it (DOCKERHUB_REPO / IMAGE_TAG)
           env:
             - name: AMQP_URL
               valueFrom:
@@ -27,6 +30,18 @@ spec:
               value: tasks
             - name: WORK_SECONDS
               value: "2"
+          # The consumer has no HTTP server. Its main loop touches /tmp/heartbeat
+          # every few seconds (also while waiting for RabbitMQ); a stale file means
+          # the process is stuck.
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - test $(( $(date +%s) - $(stat -c %Y /tmp/heartbeat) )) -lt 60
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
           resources:
             requests: { cpu: 50m, memory: 64Mi }
             limits:   { cpu: 200m, memory: 128Mi }

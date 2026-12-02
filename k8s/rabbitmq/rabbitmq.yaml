@@ -1,34 +1,26 @@
-
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: v1
+kind: ConfigMap
 metadata:
-  name: rabbitmq
-  labels: { app: rabbitmq }
-spec:
-  replicas: 1
-  selector:
-    matchLabels: { app: rabbitmq }
-  template:
-    metadata:
-      labels: { app: rabbitmq }
-    spec:
-      containers:
-        - name: rabbitmq
-          image: rabbitmq:4.0-management
-          ports:
-            - { name: amqp, containerPort: 5672 }
-            - { name: management, containerPort: 15672 }
-          envFrom:
-            - secretRef: { name: rabbitmq-secret }
-          readinessProbe:
-            exec:
-              command: ["rabbitmq-diagnostics", "-q", "ping"]
-            initialDelaySeconds: 20
-            periodSeconds: 10
-          resources:
-            requests: { cpu: 200m, memory: 256Mi }
-            limits:   { memory: 512Mi }
+  name: rabbitmq-config
+data:
+  # Without this RabbitMQ blocks publishers at 40% of the 768Mi limit (~300Mi),
+  # which a fresh node almost reaches on its own.
+  20-memory.conf: |
+    vm_memory_high_watermark.relative = 0.7
 ---
+# Headless Service: gives the StatefulSet pod a stable DNS identity (rabbitmq-0),
+# so the RabbitMQ node name, and therefore its data directory, survives restarts.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq-headless
+spec:
+  clusterIP: None
+  selector: { app: rabbitmq }
+  ports:
+    - { name: amqp, port: 5672, targetPort: 5672 }
+---
+# Regular Service used by the apps and by KEDA
 apiVersion: v1
 kind: Service
 metadata:
@@ -38,3 +30,77 @@ spec:
   ports:
     - { name: amqp, port: 5672, targetPort: 5672 }
     - { name: management, port: 15672, targetPort: 15672 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+  labels: { app: rabbitmq }
+spec:
+  serviceName: rabbitmq-headless
+  replicas: 1
+  selector:
+    matchLabels: { app: rabbitmq }
+  template:
+    metadata:
+      labels: { app: rabbitmq }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999        # "rabbitmq" user in the official image
+        runAsGroup: 999
+        fsGroup: 999          # makes the PVC writable for that user
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 60   # let RabbitMQ flush queues to disk on shutdown
+      containers:
+        - name: rabbitmq
+          # rabbitmq:4.1-management, pinned by digest for reproducible deploys
+          image: rabbitmq:4.1-management@sha256:8699e1329a59f86824f92d0fbb74d2ff8bc86e1a190d3e165cceb0f22e21bbb0
+          ports:
+            - { name: amqp, containerPort: 5672 }
+            - { name: management, containerPort: 15672 }
+          envFrom:
+            - secretRef: { name: rabbitmq-secret }
+          # rabbitmq-diagnostics starts an Erlang VM, which takes a few seconds:
+          # the old 1s default timeout made the pod flap between ready/not ready.
+          readinessProbe:
+            exec:
+              command: ["rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            timeoutSeconds: 15
+          livenessProbe:
+            exec:
+              command: ["rabbitmq-diagnostics", "-q", "ping"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 15
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 200m, memory: 512Mi }
+            limits:   { memory: 768Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            # The root filesystem stays writable: the image entrypoint writes
+            # under /etc/rabbitmq at startup. Data goes to the PVC below.
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/rabbitmq
+            - name: config
+              mountPath: /etc/rabbitmq/conf.d/20-memory.conf
+              subPath: 20-memory.conf
+      volumes:
+        - name: config
+          configMap:
+            name: rabbitmq-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

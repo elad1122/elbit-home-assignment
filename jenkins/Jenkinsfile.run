@@ -1,84 +1,138 @@
+// Job 3: run the Flask app + Nginx proxy, expose Nginx on 127.0.0.1 only, verify.
+// Normally triggered by 0-ci-pipeline, which passes the exact tags jobs 1 and 2 built.
+// Parameters (created by jenkins/jobs.groovy): DOCKERHUB_REPO, APP_TAG, NGINX_TAG, KEEP_RUNNING
 pipeline {
     agent any
 
+    options {
+        timeout(time: 10, unit: 'MINUTES')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        disableConcurrentBuilds()
+    }
+
     environment {
-        NETWORK = 'app-net'
-        PORT    = '8081'
-        HARDEN  = '--read-only --cap-drop ALL --security-opt no-new-privileges'
+        // Per-build names: leftovers or a KEEP_RUNNING demo never collide with a new run
+        NETWORK      = "app-net-${env.BUILD_NUMBER}"
+        PROXY_NAME   = "docker-proxy-${env.BUILD_NUMBER}"
+        APP_NAME     = "flask-app-${env.BUILD_NUMBER}"
+        NGINX_NAME   = "nginx-proxy-${env.BUILD_NUMBER}"
+        RUN_LABEL    = 'elbit.job=3-run-and-verify'
+        HARDEN       = '--read-only --cap-drop ALL --security-opt no-new-privileges'
+        // Read-only Docker API gateway: only GET /containers (+ /_ping, /version) is allowed
+        SOCKET_PROXY = 'tecnativa/docker-socket-proxy:v0.4.1@sha256:3400c429c5f9e1b21d62130fb93b16e2e772d4fb7695bd52fc2b743800b9fe9e'
     }
 
     stages {
         stage('Resolve images') {
             steps {
                 script {
-                    def tag = params.IMAGE_TAG?.trim()
-                    if (!tag) {
-                        tag = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
+                    def repo     = params.DOCKERHUB_REPO?.trim()
+                    def appTag   = params.APP_TAG?.trim()
+                    def nginxTag = params.NGINX_TAG?.trim()
+                    if (!repo || !appTag || !nginxTag) {
+                        error('DOCKERHUB_REPO, APP_TAG and NGINX_TAG are required. Run 0-ci-pipeline, ' +
+                              'or pass the tags shown in the descriptions of the last 1-build-flask-app / 2-build-nginx-proxy builds.')
                     }
-                    env.APP_IMAGE   = "elad1122/flask-app:${tag}"
-                    env.NGINX_IMAGE = "elad1122/nginx-proxy:${tag}"
+                    env.APP_IMAGE   = "${repo}/flask-app:${appTag}"
+                    env.NGINX_IMAGE = "${repo}/nginx-proxy:${nginxTag}"
+                    currentBuild.description = "${appTag} / ${nginxTag}"
                     echo "Using ${env.APP_IMAGE} and ${env.NGINX_IMAGE}"
                 }
             }
         }
 
-        stage('Cleanup old run') {
+        stage('Cleanup stale runs') {
             steps {
+                // Anything left by earlier builds of this job (crashes, KEEP_RUNNING demos)
                 sh '''
-                    docker rm -f nginx-proxy flask-app 2>/dev/null || true
-                    docker network rm $NETWORK 2>/dev/null || true
+                    stale=$(docker ps -aq --filter "label=$RUN_LABEL")
+                    [ -n "$stale" ] && docker rm -f $stale || true
+                    for net in $(docker network ls -q --filter "label=$RUN_LABEL"); do
+                      docker network rm "$net" || true
+                    done
                 '''
             }
         }
 
         stage('Pull images') {
             steps {
-                sh 'docker pull $APP_IMAGE && docker pull $NGINX_IMAGE'
+                sh 'docker pull "$APP_IMAGE" && docker pull "$NGINX_IMAGE"'
             }
         }
 
         stage('Run containers') {
             steps {
                 sh '''
-                    docker network create $NETWORK
+                    docker network create --label "$RUN_LABEL" "$NETWORK"
 
-                    # Group that owns docker.sock - Flask joins it instead of running as root
-                    DOCKER_GID=$(stat -L -c %g /var/run/docker.sock)
+                    # 1. Socket proxy: the only container that touches docker.sock (mounted read-only).
+                    #    No published port; reachable only inside $NETWORK as "docker-proxy".
+                    docker run -d --name "$PROXY_NAME" --label "$RUN_LABEL" \
+                      --network "$NETWORK" --network-alias docker-proxy \
+                      -e CONTAINERS=1 \
+                      -v /var/run/docker.sock:/var/run/docker.sock:ro \
+                      --read-only --tmpfs /run --tmpfs /tmp --security-opt no-new-privileges \
+                      "$SOCKET_PROXY"
 
-                    # Flask: talks to the local Docker engine via the socket,
-                    # runs as non-root (uid 10001), no published port
-                    docker run -d --name flask-app --network $NETWORK \
-                      --group-add $DOCKER_GID \
-                      -v /var/run/docker.sock:/var/run/docker.sock \
-                      $HARDEN --tmpfs /tmp \
-                      $APP_IMAGE
+                    # 2. Flask: non-root, no socket mount, no published port.
+                    #    Talks to the Docker engine only through the proxy.
+                    docker run -d --name "$APP_NAME" --label "$RUN_LABEL" \
+                      --network "$NETWORK" --network-alias flask-app \
+                      -e DOCKER_HOST=tcp://docker-proxy:2375 \
+                      $HARDEN --tmpfs /tmp:uid=10001,gid=10001 \
+                      "$APP_IMAGE"
 
-                    # Nginx: non-root (uid 101), published ONLY on localhost
-                    docker run -d --name nginx-proxy --network $NETWORK \
-                      $HARDEN --tmpfs /tmp --tmpfs /var/cache/nginx \
-                      -p 127.0.0.1:$PORT:8080 \
-                      $NGINX_IMAGE
+                    # 3. Nginx: non-root, published ONLY on the loopback interface of the
+                    #    Jenkins machine, on a free port chosen by Docker.
+                    #    tmpfs mounts are root-owned by default; uid/gid=101 (nginx) lets the
+                    #    non-root master create its temp dirs on the read-only filesystem.
+                    docker run -d --name "$NGINX_NAME" --label "$RUN_LABEL" \
+                      --network "$NETWORK" \
+                      $HARDEN --tmpfs /tmp:uid=101,gid=101 --tmpfs /var/cache/nginx:uid=101,gid=101 \
+                      -p 127.0.0.1::8080 \
+                      "$NGINX_IMAGE"
                 '''
+                script {
+                    env.NGINX_URL = 'http://' + sh(script: 'docker port "$NGINX_NAME" 8080/tcp', returnStdout: true).trim()
+                    echo "Nginx is published on ${env.NGINX_URL}"
+                }
             }
         }
 
         stage('Verify') {
             steps {
                 sh '''
-                    for i in $(seq 1 10); do
-                      if RESPONSE=$(curl -sf http://127.0.0.1:$PORT/); then
+                    # Exposure: Nginx bound to 127.0.0.1 only, nothing else published
+                    case "$NGINX_URL" in
+                      http://127.0.0.1:*) ;;
+                      *) echo "Nginx is not bound to 127.0.0.1: $NGINX_URL"; exit 1 ;;
+                    esac
+                    for c in "$APP_NAME" "$PROXY_NAME"; do
+                      if [ -n "$(docker port "$c")" ]; then echo "$c must not publish ports"; exit 1; fi
+                    done
+
+                    for i in $(seq 1 15); do
+                      if RESPONSE=$(curl -sf "$NGINX_URL/"); then
                         echo "Response: $RESPONSE"
-                        echo "$RESPONSE" | grep -q '"running_containers"' || { echo "Bad body"; exit 1; }
-                        echo "$RESPONSE" | grep -q '"source_ip"'          || { echo "No source IP"; exit 1; }
-                        echo "Verification passed"
-                        exit 0
+                        echo "$RESPONSE" | python3 -c '
+import json, sys
+body = json.load(sys.stdin)
+errors = []
+if not body.get("source_ip"):
+    errors.append("X-Source-IP header was not injected by Nginx (source_ip is empty)")
+if body.get("running_containers", 0) < 2:
+    errors.append("expected at least 2 running containers, got %s" % body.get("running_containers"))
+if errors:
+    sys.exit("Verification failed: " + "; ".join(errors))
+print("Verification passed: source_ip=%s, running_containers=%d" % (body["source_ip"], body["running_containers"]))
+'
+                        exit $?
                       fi
-                      echo "Waiting for app... ($i/10)"
+                      echo "Waiting for app... ($i/15)"
                       sleep 2
                     done
                     echo "App did not respond"
-                    docker logs flask-app || true
-                    docker logs nginx-proxy || true
                     exit 1
                 '''
             }
@@ -86,15 +140,22 @@ pipeline {
     }
 
     post {
+        failure {
+            sh '''
+                for c in "$PROXY_NAME" "$APP_NAME" "$NGINX_NAME"; do
+                  echo "----- logs: $c"; docker logs "$c" 2>&1 | tail -50 || true
+                done
+            '''
+        }
         always {
             script {
-                if (!params.KEEP_RUNNING) {
-                    sh '''
-                        docker rm -f nginx-proxy flask-app || true
-                        docker network rm $NETWORK || true
-                    '''
+                if (params.KEEP_RUNNING && currentBuild.currentResult == 'SUCCESS') {
+                    echo "Containers left running for the demo: ${env.NGINX_URL} (removed by the next run of this job)"
                 } else {
-                    echo "Containers left running on http://127.0.0.1:${PORT}"
+                    sh '''
+                        docker rm -f "$NGINX_NAME" "$APP_NAME" "$PROXY_NAME" >/dev/null 2>&1 || true
+                        docker network rm "$NETWORK" >/dev/null 2>&1 || true
+                    '''
                 }
             }
         }

@@ -1,0 +1,7 @@
+# Install once:  pip install pre-commit && pre-commit install
+# Every commit is then scanned for secrets with the rules in .gitleaks.toml.
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.21.2
+    hooks:
+      - id: gitleaks

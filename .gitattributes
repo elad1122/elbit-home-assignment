@@ -1,0 +1,4 @@
+# Keep LF endings in the working tree on every OS.
+# Scripts, Jenkinsfiles and manifests run on Linux (Jenkins, WSL, containers);
+# CRLF breaks bash ("$'\r': command not found") and shebang lines.
+* text=auto eol=lf

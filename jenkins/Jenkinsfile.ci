@@ -1,0 +1,59 @@
+// 0-ci-pipeline: the entry point, polled on every push to main.
+//   1. builds all images in parallel (jobs 1, 2, 4, 5)
+//   2. runs job 3 with the exact tags that jobs 1 and 2 produced
+// Job 3 therefore never guesses a tag or assumes both images exist for its own HEAD.
+pipeline {
+    agent any
+
+    options {
+        timeout(time: 45, unit: 'MINUTES')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        disableConcurrentBuilds()
+    }
+
+    stages {
+        stage('Build images') {
+            parallel {
+                stage('Flask app') {
+                    steps {
+                        script { env.APP_TAG = build(job: '1-build-flask-app').buildVariables.IMAGE_TAG }
+                    }
+                }
+                stage('Nginx proxy') {
+                    steps {
+                        script { env.NGINX_TAG = build(job: '2-build-nginx-proxy').buildVariables.IMAGE_TAG }
+                    }
+                }
+                stage('Queue producer') {
+                    steps {
+                        script { env.PRODUCER_TAG = build(job: '4-build-queue-producer').buildVariables.IMAGE_TAG }
+                    }
+                }
+                stage('Queue consumer') {
+                    steps {
+                        script { env.CONSUMER_TAG = build(job: '5-build-queue-consumer').buildVariables.IMAGE_TAG }
+                    }
+                }
+            }
+        }
+
+        stage('Run and verify') {
+            steps {
+                build job: '3-run-and-verify', parameters: [
+                    string(name: 'APP_TAG',   value: env.APP_TAG),
+                    string(name: 'NGINX_TAG', value: env.NGINX_TAG),
+                ]
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                currentBuild.description = "app ${env.APP_TAG}, nginx ${env.NGINX_TAG}, producer ${env.PRODUCER_TAG}, consumer ${env.CONSUMER_TAG}"
+                echo "K8s deploy of these images: IMAGE_TAG=${env.PRODUCER_TAG} ./k8s/setup-cluster.sh"
+            }
+        }
+    }
+}

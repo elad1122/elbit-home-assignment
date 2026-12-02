@@ -1,0 +1,102 @@
+// Generic image pipeline, shared by every image job (flask-app, nginx-proxy,
+// queue-producer, queue-consumer). The jobs and their parameters are created by
+// jenkins/jobs.groovy:
+//   DOCKERHUB_REPO  Docker Hub user/org          (e.g. elad1122)
+//   IMAGE_NAME      repository name              (e.g. flask-app)
+//   CONTEXT_DIR     build context in this repo   (e.g. app)
+//   VERSION         optional extra semver tag    (e.g. 1.1.0)
+// Exposes IMAGE_TAG to callers (build(...).buildVariables.IMAGE_TAG).
+pipeline {
+    agent any
+
+    options {
+        timeout(time: 20, unit: 'MINUTES')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        disableConcurrentBuilds()
+    }
+
+    environment {
+        HADOLINT_IMAGE = 'hadolint/hadolint:v2.12.0@sha256:30a8fd2e785ab6176eed53f74769e04f125afb2f74a6c52aef7d463583b6d45e'
+        TRIVY_IMAGE    = 'aquasec/trivy:0.58.1@sha256:ab70a02200597efa04748f210f793936eb647cbcdb0ea69cc30b226d6f5a22c7'
+    }
+
+    stages {
+        stage('Set tag') {
+            steps {
+                script {
+                    if (!params.DOCKERHUB_REPO?.trim() || !params.IMAGE_NAME?.trim() || !params.CONTEXT_DIR?.trim()) {
+                        error 'DOCKERHUB_REPO, IMAGE_NAME and CONTEXT_DIR are required (run the seed job to create the job parameters)'
+                    }
+                    env.IMAGE     = "${params.DOCKERHUB_REPO.trim()}/${params.IMAGE_NAME.trim()}"
+                    env.IMAGE_TAG = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
+                    currentBuild.description = "${env.IMAGE}:${env.IMAGE_TAG}"
+                    echo "Image: ${env.IMAGE}:${env.IMAGE_TAG}"
+                }
+            }
+        }
+
+        stage('Lint Dockerfile') {
+            steps {
+                sh 'docker run --rm -i "$HADOLINT_IMAGE" < "$CONTEXT_DIR/Dockerfile"'
+            }
+        }
+
+        stage('Build') {
+            steps {
+                sh '''
+                    docker build \
+                      --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
+                      --label org.opencontainers.image.source="$GIT_URL" \
+                      -t "$IMAGE:$IMAGE_TAG" "$CONTEXT_DIR"
+                '''
+            }
+        }
+
+        stage('Security scan') {
+            steps {
+                // Fail on CRITICAL vulnerabilities that have a fix available.
+                // The named volume caches the vulnerability DB between builds.
+                sh '''
+                    docker run --rm \
+                      -v /var/run/docker.sock:/var/run/docker.sock \
+                      -v trivy-cache:/root/.cache/trivy \
+                      "$TRIVY_IMAGE" image \
+                        --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress \
+                        "$IMAGE:$IMAGE_TAG"
+                '''
+            }
+        }
+
+        stage('Push') {
+            steps {
+                // Per-build Docker config directory: the login never touches the shared
+                // ~/.docker/config.json, so parallel jobs cannot log each other out.
+                withEnv(["DOCKER_CONFIG=${env.WORKSPACE_TMP}/docker-config"]) {
+                    withCredentials([usernamePassword(credentialsId: 'dockerhub-creds',
+                            usernameVariable: 'DH_USER', passwordVariable: 'DH_PASS')]) {
+                        sh '''
+                            mkdir -p "$DOCKER_CONFIG"
+                            echo "$DH_PASS" | docker login -u "$DH_USER" --password-stdin
+                            docker push "$IMAGE:$IMAGE_TAG"
+                            if [ -n "${VERSION:-}" ]; then
+                              docker tag "$IMAGE:$IMAGE_TAG" "$IMAGE:$VERSION"
+                              docker push "$IMAGE:$VERSION"
+                            fi
+                        '''
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            sh '''
+                DOCKER_CONFIG="$WORKSPACE_TMP/docker-config" docker logout >/dev/null 2>&1 || true
+                rm -rf "$WORKSPACE_TMP/docker-config"
+                docker image rm "$IMAGE:$IMAGE_TAG" ${VERSION:+"$IMAGE:$VERSION"} >/dev/null 2>&1 || true
+            '''
+        }
+    }
+}

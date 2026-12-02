@@ -1,0 +1,53 @@
+# NOTE: NetworkPolicies are only enforced by a CNI that supports them.
+# setup-cluster.sh starts minikube with --cni=calico for that reason
+# (the default kindnet CNI accepts these objects but ignores them).
+
+# 1) Default deny: no pod in this namespace accepts traffic unless allowed below.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+---
+# 2) RabbitMQ AMQP: only the producer, the consumer and the KEDA operator
+#    (it connects to read the queue length for the consumer scaler).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rabbitmq-allow-amqp
+spec:
+  podSelector:
+    matchLabels: { app: rabbitmq }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: producer }
+        - podSelector:
+            matchLabels: { app: consumer }
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: keda
+          podSelector:
+            matchLabels:
+              app: keda-operator
+      ports:
+        - { protocol: TCP, port: 5672 }
+---
+# 3) Producer API: reachable from pods in this namespace (demo load generator).
+#    kubectl port-forward does not go through the pod network, so it still works.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: producer-allow-http
+spec:
+  podSelector:
+    matchLabels: { app: producer }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - { protocol: TCP, port: 5000 }

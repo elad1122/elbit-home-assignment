@@ -2,26 +2,29 @@
 
 ## Repository structure
 ```
-├── app/                  # Flask app: lists running Docker containers (item 1)
-├── nginx/                # Nginx reverse proxy → Flask, injects source IP (item 2)
+├── app/                     # Flask app: lists running Docker containers (item 1)
+├── nginx/                   # Nginx reverse proxy → Flask, injects the source IP (item 2)
 ├── jenkins/
-│   ├── jobs.groovy       # Job DSL seed script – creates the 3 jobs
-│   ├── Jenkinsfile.app   # Job 1: build + push Flask image
-│   ├── Jenkinsfile.nginx # Job 2: build + push Nginx image
-│   └── Jenkinsfile.run   # Job 3: run both, expose on localhost, verify
-├── producer/             # K8s app: Flask API that publishes to RabbitMQ (item 4)
-├── consumer/             # K8s app: worker that consumes from RabbitMQ (item 4)
-└── k8s/
-    ├── setup-cluster.sh  # minikube + metrics-server + KEDA + RabbitMQ secret + RabbitMQ
-    ├── rabbitmq/         # RabbitMQ Deployment + Service
-    ├── producer/         # producer Deployment + Service
-    ├── consumer/         # consumer Deployment
-    └── keda/             # TriggerAuthentication + ScaledObjects
+│   ├── jobs.groovy          # Job DSL seed script – creates all jobs
+│   ├── Jenkinsfile.ci       # 0-ci-pipeline: polls main, builds all images in parallel, then runs job 3
+│   ├── Jenkinsfile.build    # Generic lint → build → scan → push pipeline (jobs 1, 2, 4, 5)
+│   └── Jenkinsfile.run      # Job 3: run both containers, expose on localhost only, verify
+├── producer/                # K8s app: Flask API that publishes to RabbitMQ (item 4)
+├── consumer/                # K8s app: worker that consumes from RabbitMQ (item 4)
+├── k8s/
+│   ├── setup-cluster.sh     # ONE command for all of item 4 (cluster, KEDA, secret, apps, scalers)
+│   ├── network-policies.yaml
+│   ├── rabbitmq/            # RabbitMQ StatefulSet + PVC + Services
+│   ├── producer/            # producer Deployment + Service
+│   ├── consumer/            # consumer Deployment
+│   └── keda/                # TriggerAuthentication + ScaledObjects
+├── .gitleaks.toml           # secret-scanning rules
+└── .pre-commit-config.yaml  # runs gitleaks on every commit
 ```
 
 ## Prerequisites
 - Windows 11 + WSL2 (Ubuntu) with Docker Desktop (WSL integration enabled) – **Docker Desktop must be running**
-- `kubectl`, `helm`, `minikube` installed in Ubuntu
+- In Ubuntu: `kubectl`, `helm`, `minikube`, `curl`, `python3`, `openssl`
 - Docker Hub account + access token
 
 ---
@@ -38,75 +41,119 @@ echo "deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] https://pkg.jenkins.
   | sudo tee /etc/apt/sources.list.d/jenkins.list > /dev/null
 sudo apt update && sudo apt install -y jenkins
 
-
+# Jenkins runs docker build/run, so it needs the docker group
 sudo usermod -aG docker jenkins
 sudo systemctl restart jenkins
 
 sudo cat /var/lib/jenkins/secrets/initialAdminPassword
 ```
 Then in the Jenkins UI:
-1. **Install suggested plugins** + **Job DSL** and **Docker Pipeline**
+1. **Install suggested plugins** + **Job DSL** and **Timestamper**
+   (the `timestamps()` option in the pipelines needs Timestamper)
 2. **Manage Jenkins → Credentials → Add**: *Username with password*, ID `dockerhub-creds`
    (Docker Hub username + access token)
 3. **New Item → Freestyle project** `seed-job`
    - Source Code Management: Git → this repo, branch `*/main`
    - Build step: **Process Job DSLs** → *Look on Filesystem* → `jenkins/jobs.groovy`
 4. Run `seed-job` (approve the script under *Manage Jenkins → In-process Script Approval* if asked)
-5. Run the generated jobs in order: **1 → 2 → 3**
+5. Run **0-ci-pipeline** (after that it runs automatically: it polls `main` every 5 minutes)
 
 ### Jobs created by the seed job
-- **1-build-flask-app** – builds `elad1122/flask-app:<sha>` and pushes to Docker Hub
-- **2-build-nginx-proxy** – builds `elad1122/nginx-proxy:<sha>` (default Nginx image, modified to
-  run as non-root + custom proxy config) and pushes
-- **3-run-and-verify** – runs both containers on a private Docker network, exposes Nginx
-  **only on 127.0.0.1:8081**, sends a request and verifies the response (including the injected source IP).
-  Parameters: `IMAGE_TAG` (empty = current commit), `KEEP_RUNNING` (leave containers up for a demo)
+| Job | Jenkinsfile | What it does |
+|---|---|---|
+| **0-ci-pipeline** | `Jenkinsfile.ci` | Entry point. Polls `main`, runs jobs 1, 2, 4, 5 **in parallel**, then job 3 with the exact tags jobs 1 and 2 built |
+| **1-build-flask-app** | `Jenkinsfile.build` | hadolint → build → Trivy scan → push `<repo>/flask-app:<sha>` |
+| **2-build-nginx-proxy** | `Jenkinsfile.build` | Same for `<repo>/nginx-proxy:<sha>` (default Nginx image, modified to run as non-root + proxy config) |
+| **3-run-and-verify** | `Jenkinsfile.run` | Runs socket-proxy + Flask + Nginx on a private network, exposes Nginx **only on 127.0.0.1**, sends a request and verifies it |
+| **4-build-queue-producer** | `Jenkinsfile.build` | Same for the K8s producer image |
+| **5-build-queue-consumer** | `Jenkinsfile.build` | Same for the K8s consumer image |
+
+Jobs 1, 2, 4 and 5 are the same generic pipeline with different parameters
+(`IMAGE_NAME`, `CONTEXT_DIR`), so there is one Jenkinsfile to maintain. The Docker Hub
+user is set once, in `jenkins/jobs.groovy` (`dockerhubRepo`), and passed to every job as
+`DOCKERHUB_REPO`.
+
+Every pipeline has a timeout, timestamps, build-log rotation and `disableConcurrentBuilds()`.
+
+**Build pipeline stages** (`Jenkinsfile.build`):
+1. **Lint** – `hadolint` on the Dockerfile (fails on warnings)
+2. **Build** – image labelled with the git revision and source URL
+3. **Security scan** – `trivy image --severity CRITICAL --ignore-unfixed --exit-code 1`
+   (fails on critical vulnerabilities that already have a fix)
+4. **Push** – `docker login --password-stdin` into a **per-build** `DOCKER_CONFIG`
+   directory, so parallel jobs never share or overwrite each other's Docker Hub login
+
+**Job 3 parameters:** `APP_TAG`, `NGINX_TAG` (filled in by 0-ci-pipeline; when running job 3
+by hand, copy them from the build descriptions of jobs 1 and 2), `KEEP_RUNNING` (leave the
+containers up for a demo; the URL is printed in the log).
+
+Job 3 uses per-build container/network names (suffix `BUILD_NUMBER`) and lets Docker choose a
+free port on `127.0.0.1`, so a leftover demo run never collides with a new one. Containers from
+earlier runs are found by label and removed at the start of the next run.
 
 ### Runtime architecture (job 3)
 ```
-                     app-net
- 127.0.0.1:8081 ┌────────────┐    ┌────────────┐
- ──────────────►│nginx-proxy │───►│ flask-app  │───► /var/run/docker.sock (local Docker engine)
-                │ uid 101    │    │ uid 10001  │
-                └────────────┘    └────────────┘
+                              app-net-<build>
+ 127.0.0.1:<port> ┌─────────────┐   ┌─────────────┐   ┌──────────────┐
+ ────────────────►│ nginx-proxy │──►│  flask-app  │──►│ docker-proxy │──► /var/run/docker.sock (:ro)
+                  │  uid 101    │   │  uid 10001  │   │ GET /containers only
+                  └─────────────┘   └─────────────┘   └──────────────┘
+   adds X-Source-IP / X-Real-IP /
+   X-Forwarded-For headers
 ```
 
+### What job 3 verifies
+- Nginx is published on `127.0.0.1` only, and the Flask app and socket proxy publish no ports
+- The response comes through Nginx and contains a non-empty `source_ip`. The Flask app reads
+  it **only** from the `X-Source-IP` header that Nginx injects (no fallback), so the check fails
+  if the header is missing
+- `running_containers >= 2` (the Flask app really talks to the Docker engine)
+
 ### Image tagging
-No `latest` tags. Jenkins images are tagged with the **git short SHA** of the commit
-they were built from (e.g. `elad1122/flask-app:a1b2c3d`), so every image is traceable to its code.
-Job 3 resolves the same SHA and runs exactly those images (or a tag passed via `IMAGE_TAG`).
-K8s app images use semantic versions (`elad1122/queue-producer:1.0.0`, `elad1122/queue-consumer:1.0.0`).
+No `latest` tags. Images are tagged with the **git short SHA** of the commit they were built from
+(e.g. `elad1122/flask-app:a1b2c3d`), so every image is traceable to its code. The build jobs
+have an optional `VERSION` parameter that also pushes a semver tag (e.g. `1.1.0`).
 
 ---
 
 ## Part 2 – Kubernetes + KEDA (item 4)
-- **Cluster:** minikube (manifests are generic and work on any K8s cluster)
-- **Queue (3rd party):** RabbitMQ
-- **Application:** `producer` (Flask API publishing to queue `tasks`) and `consumer` (worker)
+- **Cluster:** minikube with the **Calico** CNI (needed to enforce NetworkPolicies)
+- **Namespace:** `default` (the manifests are applied with plain `kubectl apply` by `setup-cluster.sh`)
+- **Queue (3rd party):** RabbitMQ, as a StatefulSet with a 1Gi PVC (durable queues survive restarts)
+- **Applications:** `producer` (Flask API publishing to queue `tasks`) and `consumer` (worker)
 - **KEDA on both:**
-  - `consumer` → RabbitMQ queue-length trigger, **0–10 pods** (scale to zero when idle)
+  - `consumer` → RabbitMQ queue-length trigger, **0–10 pods** (1 pod per 5 waiting messages, scale to zero when idle)
   - `producer` → CPU trigger, **1–5 pods** (CPU triggers cannot scale to zero)
-- KEDA creates and manages an HPA for each ScaledObject (`kubectl get hpa`)
+- KEDA creates and manages an HPA for each ScaledObject (`kubectl get hpa`).
+  The Deployments have no `replicas:` field, so `kubectl apply` never fights the autoscaler.
 
-### Option A – automated setup
+### Setup – one command
 ```bash
+# Images built by Jenkins for a commit (tag printed at the end of 0-ci-pipeline):
+IMAGE_TAG=<git-sha> ./k8s/setup-cluster.sh
+
+# Or the semver images written in the Deployment manifests (build them once with VERSION=1.1.0 in jobs 4 and 5):
 ./k8s/setup-cluster.sh
 ```
-Starts minikube, enables metrics-server, installs KEDA (pinned version), generates the RabbitMQ
-secret and deploys RabbitMQ.
+The script is idempotent. It:
+1. starts minikube with Calico (or reuses a running cluster) and enables metrics-server
+2. installs KEDA (pinned chart version) with Helm
+3. **generates** the `rabbitmq-secret` (random password, created only if missing)
+4. applies RabbitMQ, producer, consumer, the KEDA scalers and NetworkPolicies with `kubectl apply`
+   (in that order, in the `default` namespace), and waits for them
 
-### Option B – manual setup
+Optional variables: `IMAGE_TAG` and `DOCKERHUB_REPO` override the image tag/repository written in
+`k8s/producer/deployment.yaml` and `k8s/consumer/deployment.yaml`.
+
+### Manual setup (what the script does, step by step)
 ```bash
-
-minikube start --driver=docker --cpus=2 --memory=4096
+minikube start --driver=docker --cpus=2 --memory=4096 --cni=calico
 minikube addons enable metrics-server
-
 
 helm repo add kedacore https://kedacore.github.io/charts
 helm repo update
-helm install keda kedacore/keda --namespace keda --create-namespace --version 2.17.2
+helm upgrade --install keda kedacore/keda --namespace keda --create-namespace --version 2.17.2 --wait
 
-# 3. RabbitMQ secret (created in the cluster only)
 RABBIT_USER=app
 RABBIT_PASS=$(openssl rand -hex 16)
 kubectl create secret generic rabbitmq-secret \
@@ -115,36 +162,53 @@ kubectl create secret generic rabbitmq-secret \
   --from-literal=host="amqp://${RABBIT_USER}:${RABBIT_PASS}@rabbitmq.default.svc.cluster.local:5672/"
 
 kubectl apply -f k8s/rabbitmq/rabbitmq.yaml
-kubectl rollout status deployment/rabbitmq --timeout=180s
+kubectl rollout status statefulset/rabbitmq --timeout=300s
+kubectl apply -f k8s/producer/deployment.yaml -f k8s/consumer/deployment.yaml
+kubectl apply -f k8s/keda/
+kubectl apply -f k8s/network-policies.yaml
+kubectl get scaledobject      # both should be READY=True
 ```
-The secret has three keys: `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` (used by RabbitMQ),
-and `host` (AMQP connection string used by the producer, the consumer and KEDA).
+
+The secret has three keys: `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` (used by RabbitMQ)
+and `host` (AMQP URL used by the producer, the consumer and KEDA). The URL uses the full name
+`rabbitmq.default.svc.cluster.local` because the KEDA operator runs in the `keda` namespace.
 
 To read the generated password (e.g. for the RabbitMQ UI):
 ```bash
 kubectl get secret rabbitmq-secret -o jsonpath='{.data.RABBITMQ_DEFAULT_PASS}' | base64 -d; echo
 ```
 
-### Deploy the apps and KEDA scalers
-```bash
-kubectl apply -f k8s/producer/deployment.yaml -f k8s/consumer/deployment.yaml
-kubectl apply -f k8s/keda/
-kubectl get scaledobject      # both should be READY=True
-```
+### Health checks
+| Workload | Readiness | Liveness |
+|---|---|---|
+| producer | `GET /ready` – RabbitMQ reachable, queue exists (declared if missing) | `GET /health` – process alive (does **not** depend on RabbitMQ, so a broker outage never causes a restart loop) |
+| consumer | – (no traffic to it) | `/tmp/heartbeat` touched every 5s by the main loop; stale for 60s → restart |
+| rabbitmq | `rabbitmq-diagnostics check_port_connectivity` | `rabbitmq-diagnostics ping` |
+
+The consumer handles **SIGTERM** (sent when KEDA scales it down): it finishes and acks the current
+message, cancels the subscription (prefetched messages go back to the queue) and closes the connection.
 
 ### Demo – queue-based scaling (consumer)
 ```bash
 kubectl port-forward svc/producer 5000:5000 &
-curl "localhost:5000/publish?count=200"   # fill the queue
-curl localhost:5000/stats                 # watch it drain
+curl -X POST "localhost:5000/publish?count=200"   # fill the queue
+curl localhost:5000/stats                          # watch it drain
 kubectl get pods -w                       # consumers scale 0 → 10 → 0
 ```
+`/publish` is POST-only and `count` must be an integer between 1 and 10000 (otherwise HTTP 400).
 
 ### Demo – CPU-based scaling (producer)
 ```bash
-kubectl run load --rm -it --image=busybox --restart=Never -- \
-  sh -c 'while true; do wget -qO- "http://producer:5000/publish?count=50" >/dev/null; done'
+kubectl run load --rm -it --image=busybox:1.36 --restart=Never -- \
+  sh -c 'while true; do wget -qO- --post-data="" "http://producer:5000/publish?count=50" >/dev/null; done'
 kubectl get hpa -w                        # producer scales 1 → 5, back to 1 after Ctrl+C
+```
+
+### Demo – persistence
+```bash
+curl localhost:5000/stats                          # note messages_waiting
+kubectl delete pod rabbitmq-0             # StatefulSet recreates it with the same PVC
+curl localhost:5000/stats                          # same queue, same durable messages
 ```
 
 ### RabbitMQ management UI (optional)
@@ -156,15 +220,33 @@ kubectl port-forward svc/rabbitmq 15672:15672
 ---
 
 ## Security
-- **Non-root containers:** Flask/producer/consumer run as uid 10001, Nginx as uid 101.
-  Containers run with a read-only root filesystem, all Linux capabilities dropped and `no-new-privileges`.
-- **Docker socket access:** the Flask app talks to the local Docker engine through `/var/run/docker.sock`
-  (as required). Instead of running as root, it joins only the group that owns the socket (`--group-add`).
-  Known risk: socket access is effectively root-level control of the Docker host. In production this would be
-  limited with a read-only API gateway that allows only `GET /containers`, or rootless Docker.
-- **Network exposure:** Flask has no published port; only Nginx is published, and only on `127.0.0.1`.
-- **K8s enforcement:** pods set `runAsNonRoot`, `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`,
-  drop all capabilities and use the `RuntimeDefault` seccomp profile.
+- **Non-root containers:** Flask/producer/consumer run as uid 10001, Nginx as uid 101, RabbitMQ as uid 999.
+  App containers run with a read-only root filesystem, all Linux capabilities dropped and `no-new-privileges`.
+- **Docker socket access:** the Flask app does **not** mount `docker.sock`. Job 3 runs
+  [`tecnativa/docker-socket-proxy`](https://github.com/Tecnativa/docker-socket-proxy) with the socket
+  mounted read-only and only `CONTAINERS=1` enabled: `GET /containers/...` is allowed, and every write
+  (`POST`, `DELETE`, exec, ...) returns 403. The Flask app reaches it with `DOCKER_HOST=tcp://docker-proxy:2375`
+  inside the private network; the proxy publishes no port.
+- **Jenkins and Docker:** the `jenkins` user is in the `docker` group, which is root-equivalent on that
+  host. That is acceptable for a single-user demo machine; in production builds would run on isolated
+  agents (ephemeral VMs/pods, rootless Docker or Kaniko/BuildKit).
+- **Network exposure:** only Nginx is published, and only on `127.0.0.1`. In K8s, NetworkPolicies deny all
+  ingress by default; RabbitMQ AMQP accepts only the producer, the consumer and the KEDA operator.
+  (Calico enforces them. The default minikube CNI, kindnet, ignores NetworkPolicies.)
+  Because everything runs in the `default` namespace, the default-deny policy applies to **every** pod
+  there; in production the app would get its own namespace so the policies are scoped to it.
+- **Supply chain:** base images are pinned by digest; every image is linted (hadolint) and scanned (Trivy)
+  before it is pushed.
 - **Secrets:** no credentials are stored in git. The Docker Hub token lives in Jenkins Credentials, and the
   RabbitMQ password is generated at setup time and stored only as a Kubernetes Secret. In production the
   Secret would be encrypted/managed (e.g. Sealed Secrets or a secret manager) and access restricted with RBAC.
+  - **Note:** early commits of this repo (`1719b89`, removed in `3cbe322`) contained a hardcoded demo
+    password in a Secret manifest. It was never used outside a local minikube and is no
+    longer valid: the password is now random per cluster. The history was not rewritten, so the old
+    value is still visible there.
+  - To prevent this from happening again, commits are scanned with **gitleaks** (`.gitleaks.toml` adds rules
+    for AMQP URLs and RabbitMQ passwords, which the default rules miss):
+    ```bash
+    pip install pre-commit && pre-commit install          # scan every commit
+    docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.21.2 git /repo --config /repo/.gitleaks.toml   # scan history
+    ```

@@ -4,7 +4,8 @@ metadata:
   name: producer
   labels: { app: producer }
 spec:
-  replicas: 1
+  # No "replicas" field: KEDA's HPA owns the replica count. Setting it here would
+  # reset the count on every "kubectl apply" and fight the autoscaler.
   selector:
     matchLabels: { app: producer }
   template:
@@ -18,7 +19,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: producer
-          image: elad1122/queue-producer:1.0.0
+          image: elad1122/queue-producer:1.1.0   # setup-cluster.sh can override it (DOCKERHUB_REPO / IMAGE_TAG)
           ports:
             - containerPort: 5000
           env:
@@ -27,9 +28,19 @@ spec:
                 secretKeyRef: { name: rabbitmq-secret, key: host }
             - name: QUEUE_NAME
               value: tasks
+          # Readiness: can we reach RabbitMQ? If not, stop sending traffic here.
           readinessProbe:
-            httpGet: { path: /health, port: 5000 }
+            httpGet: { path: /ready, port: 5000 }
             initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # Liveness: is the process itself alive? Deliberately does NOT check
+          # RabbitMQ: a broker outage must not cause a restart loop.
+          livenessProbe:
+            httpGet: { path: /health, port: 5000 }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
           resources:
             requests: { cpu: 100m, memory: 128Mi }   # CPU request is required for the CPU trigger
             limits:   { cpu: 500m, memory: 256Mi }
