@@ -4,6 +4,7 @@ pipeline {
     environment {
         NETWORK = 'app-net'
         PORT    = '8081'
+        HARDEN  = '--read-only --cap-drop ALL --security-opt no-new-privileges'
     }
 
     stages {
@@ -24,7 +25,7 @@ pipeline {
         stage('Cleanup old run') {
             steps {
                 sh '''
-                    docker rm -f flask-app nginx-proxy 2>/dev/null || true
+                    docker rm -f nginx-proxy flask-app 2>/dev/null || true
                     docker network rm $NETWORK 2>/dev/null || true
                 '''
             }
@@ -41,13 +42,22 @@ pipeline {
                 sh '''
                     docker network create $NETWORK
 
-                    # Flask: NO published port - reachable only through Nginx
-                    docker run -d --name flask-app --network $NETWORK \
-                      -v /var/run/docker.sock:/var/run/docker.sock $APP_IMAGE
+                    # Group that owns docker.sock - Flask joins it instead of running as root
+                    DOCKER_GID=$(stat -L -c %g /var/run/docker.sock)
 
-                    # Nginx: published ONLY on localhost of the Jenkins machine
+                    # Flask: talks to the local Docker engine via the socket,
+                    # runs as non-root (uid 10001), no published port
+                    docker run -d --name flask-app --network $NETWORK \
+                      --group-add $DOCKER_GID \
+                      -v /var/run/docker.sock:/var/run/docker.sock \
+                      $HARDEN --tmpfs /tmp \
+                      $APP_IMAGE
+
+                    # Nginx: non-root (uid 101), published ONLY on localhost
                     docker run -d --name nginx-proxy --network $NETWORK \
-                      -p 127.0.0.1:$PORT:80 $NGINX_IMAGE
+                      $HARDEN --tmpfs /tmp --tmpfs /var/cache/nginx \
+                      -p 127.0.0.1:$PORT:8080 \
+                      $NGINX_IMAGE
                 '''
             }
         }
@@ -80,7 +90,7 @@ pipeline {
             script {
                 if (!params.KEEP_RUNNING) {
                     sh '''
-                        docker rm -f flask-app nginx-proxy || true
+                        docker rm -f nginx-proxy flask-app || true
                         docker network rm $NETWORK || true
                     '''
                 } else {

@@ -11,9 +11,14 @@ spec:
     metadata:
       labels: { app: consumer }
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: consumer
-          image: elad1122/queue-consumer:v1.0
+          image: elad1122/queue-consumer:1.0.0
           env:
             - name: AMQP_URL
               valueFrom:
@@ -25,3 +30,14 @@ spec:
           resources:
             requests: { cpu: 50m, memory: 64Mi }
             limits:   { cpu: 200m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

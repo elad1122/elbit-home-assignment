@@ -11,9 +11,14 @@ spec:
     metadata:
       labels: { app: producer }
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: producer
-          image: elad1122/queue-producer:v1.0
+          image: elad1122/queue-producer:1.0.0
           ports:
             - containerPort: 5000
           env:
@@ -28,6 +33,17 @@ spec:
           resources:
             requests: { cpu: 100m, memory: 128Mi }   # CPU request is required for the CPU trigger
             limits:   { cpu: 500m, memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp          # gunicorn needs a writable /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

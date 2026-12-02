@@ -12,7 +12,7 @@ def list_containers():
         {
             "id": c.short_id,
             "name": c.name,
-            "image": c.image.tags[0] if c.image.tags else c.image.short_id,
+            "image": c.attrs["Config"]["Image"],
             "status": c.status,
         }
         for c in client.containers.list()
