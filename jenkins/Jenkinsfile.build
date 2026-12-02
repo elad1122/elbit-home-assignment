@@ -95,13 +95,25 @@ pipeline {
                 withEnv(["DOCKER_CONFIG=${env.WORKSPACE_TMP}/docker-config"]) {
                     withCredentials([usernamePassword(credentialsId: 'dockerhub-creds',
                             usernameVariable: 'DH_USER', passwordVariable: 'DH_PASS')]) {
+                        // Registry calls are retried with a backoff: with four image jobs
+                        // running in parallel, a single login/push occasionally times out.
                         sh '''
                             mkdir -p "$DOCKER_CONFIG"
-                            echo "$DH_PASS" | docker login -u "$DH_USER" --password-stdin
-                            docker push "$IMAGE:$IMAGE_TAG"
+                            with_retry() {
+                              for attempt in 1 2 3; do
+                                "$@" && return 0
+                                [ "$attempt" -eq 3 ] && return 1
+                                echo "Attempt $attempt failed, retrying in $((attempt * 10))s"
+                                sleep $((attempt * 10))
+                              done
+                            }
+                            login() { echo "$DH_PASS" | docker login -u "$DH_USER" --password-stdin; }
+
+                            with_retry login
+                            with_retry docker push "$IMAGE:$IMAGE_TAG"
                             if [ -n "${VERSION:-}" ]; then
                               docker tag "$IMAGE:$IMAGE_TAG" "$IMAGE:$VERSION"
-                              docker push "$IMAGE:$VERSION"
+                              with_retry docker push "$IMAGE:$VERSION"
                             fi
                         '''
                     }
