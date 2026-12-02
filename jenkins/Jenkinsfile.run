@@ -1,8 +1,10 @@
 // Job 3: run the Flask app + Nginx proxy, expose Nginx on 127.0.0.1 only, verify.
-// Normally triggered by 0-ci-pipeline, which passes the exact tags jobs 1 and 2 built.
-// Parameters (created by jenkins/jobs.groovy): DOCKERHUB_REPO, APP_TAG, NGINX_TAG, KEEP_RUNNING
+// Normally triggered by 0-ci-pipeline, which passes the tag (commit short SHA) that
+// jobs 1 and 2 built from the same commit.
+// Parameters (created by jenkins/jobs.groovy): DOCKERHUB_REPO, IMAGE_TAG, KEEP_RUNNING
 pipeline {
-    agent any
+    // Same build agent as the image jobs: "127.0.0.1 only" means the agent's loopback
+    agent { label 'docker' }
 
     options {
         timeout(time: 10, unit: 'MINUTES')
@@ -27,16 +29,15 @@ pipeline {
         stage('Resolve images') {
             steps {
                 script {
-                    def repo     = params.DOCKERHUB_REPO?.trim()
-                    def appTag   = params.APP_TAG?.trim()
-                    def nginxTag = params.NGINX_TAG?.trim()
-                    if (!repo || !appTag || !nginxTag) {
-                        error('DOCKERHUB_REPO, APP_TAG and NGINX_TAG are required. Run 0-ci-pipeline, ' +
-                              'or pass the tags shown in the descriptions of the last 1-build-flask-app / 2-build-nginx-proxy builds.')
+                    def repo = params.DOCKERHUB_REPO?.trim()
+                    def tag  = params.IMAGE_TAG?.trim()
+                    if (!repo || !tag) {
+                        error('DOCKERHUB_REPO and IMAGE_TAG are required. Run 0-ci-pipeline, ' +
+                              'or pass the tag shown in the description of its last successful build.')
                     }
-                    env.APP_IMAGE   = "${repo}/flask-app:${appTag}"
-                    env.NGINX_IMAGE = "${repo}/nginx-proxy:${nginxTag}"
-                    currentBuild.description = "${appTag} / ${nginxTag}"
+                    env.APP_IMAGE   = "${repo}/flask-app:${tag}"
+                    env.NGINX_IMAGE = "${repo}/nginx-proxy:${tag}"
+                    currentBuild.description = tag
                     echo "Using ${env.APP_IMAGE} and ${env.NGINX_IMAGE}"
                 }
             }

@@ -1,9 +1,13 @@
 // 0-ci-pipeline: the entry point, polled on every push to main.
-//   1. builds all images in parallel (jobs 1, 2, 4, 5)
-//   2. runs job 3 with the exact tags that jobs 1 and 2 produced
-// Job 3 therefore never guesses a tag or assumes both images exist for its own HEAD.
+//   1. resolves the commit to build ONCE (the HEAD of main at the start of the run)
+//   2. builds all images in parallel (jobs 1, 2, 4, 5) from exactly that commit
+//   3. runs job 3 with the single image tag they all produced
+// A commit pushed while this run is in progress cannot end up in only some of the images.
 pipeline {
-    agent any
+    // No top-level agent: while the downstream jobs run, this pipeline only waits.
+    // Holding an executor of the build agent here would starve (or deadlock) the
+    // four parallel builds on a small agent.
+    agent none
 
     options {
         timeout(time: 45, unit: 'MINUTES')
@@ -13,27 +17,35 @@ pipeline {
     }
 
     stages {
+        stage('Resolve commit') {
+            agent { label 'docker' }
+            steps {
+                script {
+                    env.COMMIT_SHA = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                    env.IMAGE_TAG  = env.COMMIT_SHA.substring(0, 7)
+                    currentBuild.description = "commit ${env.IMAGE_TAG}"
+                    echo "Building every image from commit ${env.COMMIT_SHA}"
+                }
+            }
+        }
+
         stage('Build images') {
-            parallel {
-                stage('Flask app') {
-                    steps {
-                        script { env.APP_TAG = build(job: '1-build-flask-app').buildVariables.IMAGE_TAG }
+            steps {
+                script {
+                    def imageJobs = ['1-build-flask-app', '2-build-nginx-proxy',
+                                     '4-build-queue-producer', '5-build-queue-consumer']
+                    def branches = [:]
+                    imageJobs.each { jobName ->
+                        branches[jobName] = {
+                            def tag = build(job: jobName, parameters: [
+                                string(name: 'COMMIT_SHA', value: env.COMMIT_SHA),
+                            ]).buildVariables.IMAGE_TAG
+                            if (tag != env.IMAGE_TAG) {
+                                error "${jobName} built tag ${tag}, expected ${env.IMAGE_TAG}"
+                            }
+                        }
                     }
-                }
-                stage('Nginx proxy') {
-                    steps {
-                        script { env.NGINX_TAG = build(job: '2-build-nginx-proxy').buildVariables.IMAGE_TAG }
-                    }
-                }
-                stage('Queue producer') {
-                    steps {
-                        script { env.PRODUCER_TAG = build(job: '4-build-queue-producer').buildVariables.IMAGE_TAG }
-                    }
-                }
-                stage('Queue consumer') {
-                    steps {
-                        script { env.CONSUMER_TAG = build(job: '5-build-queue-consumer').buildVariables.IMAGE_TAG }
-                    }
+                    parallel branches
                 }
             }
         }
@@ -41,8 +53,7 @@ pipeline {
         stage('Run and verify') {
             steps {
                 build job: '3-run-and-verify', parameters: [
-                    string(name: 'APP_TAG',   value: env.APP_TAG),
-                    string(name: 'NGINX_TAG', value: env.NGINX_TAG),
+                    string(name: 'IMAGE_TAG', value: env.IMAGE_TAG),
                 ]
             }
         }
@@ -50,10 +61,8 @@ pipeline {
 
     post {
         success {
-            script {
-                currentBuild.description = "app ${env.APP_TAG}, nginx ${env.NGINX_TAG}, producer ${env.PRODUCER_TAG}, consumer ${env.CONSUMER_TAG}"
-                echo "K8s deploy of these images: IMAGE_TAG=${env.PRODUCER_TAG} ./k8s/setup-cluster.sh"
-            }
+            echo "All images: <repo>/<image>:${env.IMAGE_TAG}"
+            echo "K8s deploy of these images: IMAGE_TAG=${env.IMAGE_TAG} ./k8s/setup-cluster.sh"
         }
     }
 }

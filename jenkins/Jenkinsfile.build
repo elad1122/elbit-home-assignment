@@ -5,9 +5,13 @@
 //   IMAGE_NAME      repository name              (e.g. flask-app)
 //   CONTEXT_DIR     build context in this repo   (e.g. app)
 //   VERSION         optional extra semver tag    (e.g. 1.1.0)
+//   COMMIT_SHA      commit to build; set by 0-ci-pipeline so every image of a run
+//                   comes from the same commit (empty = HEAD of main)
 // Exposes IMAGE_TAG to callers (build(...).buildVariables.IMAGE_TAG).
 pipeline {
-    agent any
+    // Runs on a dedicated build agent, never on the Jenkins controller
+    // (the controller has 0 executors; see README "Build agent").
+    agent { label 'docker' }
 
     options {
         timeout(time: 20, unit: 'MINUTES')
@@ -28,8 +32,24 @@ pipeline {
                     if (!params.DOCKERHUB_REPO?.trim() || !params.IMAGE_NAME?.trim() || !params.CONTEXT_DIR?.trim()) {
                         error 'DOCKERHUB_REPO, IMAGE_NAME and CONTEXT_DIR are required (run the seed job to create the job parameters)'
                     }
+                    def commit = params.COMMIT_SHA?.trim()
+                    if (commit) {
+                        // Validated before it reaches the shell
+                        if (!(commit ==~ /[0-9a-f]{7,40}/)) {
+                            error "COMMIT_SHA must be a git commit hash, got '${commit}'"
+                        }
+                        // The automatic checkout took the HEAD of main; switch to the
+                        // requested commit (fetched by hash if main has moved past it).
+                        withEnv(["COMMIT=${commit}"]) {
+                            sh '''
+                                git cat-file -e "${COMMIT}^{commit}" 2>/dev/null || git fetch --no-tags origin "$COMMIT"
+                                git checkout --detach "$COMMIT"
+                            '''
+                        }
+                    }
                     env.IMAGE     = "${params.DOCKERHUB_REPO.trim()}/${params.IMAGE_NAME.trim()}"
-                    env.IMAGE_TAG = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
+                    // Always exactly 7 chars (same rule as 0-ci-pipeline, which checks the tag)
+                    env.IMAGE_TAG = sh(script: 'git rev-parse HEAD', returnStdout: true).trim().substring(0, 7)
                     currentBuild.description = "${env.IMAGE}:${env.IMAGE_TAG}"
                     echo "Image: ${env.IMAGE}:${env.IMAGE_TAG}"
                 }

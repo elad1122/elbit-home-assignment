@@ -6,9 +6,10 @@
 ├── nginx/                   # Nginx reverse proxy → Flask, injects the source IP (item 2)
 ├── jenkins/
 │   ├── jobs.groovy          # Job DSL seed script – creates all jobs
-│   ├── Jenkinsfile.ci       # 0-ci-pipeline: polls main, builds all images in parallel, then runs job 3
+│   ├── Jenkinsfile.ci       # 0-ci-pipeline: polls main, builds all images in parallel from one commit, then runs job 3
 │   ├── Jenkinsfile.build    # Generic lint → build → scan → push pipeline (jobs 1, 2, 4, 5)
-│   └── Jenkinsfile.run      # Job 3: run both containers, expose on localhost only, verify
+│   ├── Jenkinsfile.run      # Job 3: run both containers, expose on localhost only, verify
+│   └── setup-agent.sh       # Build agent on the same machine (own user, systemd service)
 ├── producer/                # K8s app: Flask API that publishes to RabbitMQ (item 4)
 ├── consumer/                # K8s app: worker that consumes from RabbitMQ (item 4)
 ├── k8s/
@@ -41,10 +42,6 @@ echo "deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] https://pkg.jenkins.
   | sudo tee /etc/apt/sources.list.d/jenkins.list > /dev/null
 sudo apt update && sudo apt install -y jenkins
 
-# Jenkins runs docker build/run, so it needs the docker group
-sudo usermod -aG docker jenkins
-sudo systemctl restart jenkins
-
 sudo cat /var/lib/jenkins/secrets/initialAdminPassword
 ```
 Then in the Jenkins UI:
@@ -52,16 +49,48 @@ Then in the Jenkins UI:
    (the `timestamps()` option in the pipelines needs Timestamper)
 2. **Manage Jenkins → Credentials → Add**: *Username with password*, ID `dockerhub-creds`
    (Docker Hub username + access token)
-3. **New Item → Freestyle project** `seed-job`
+3. Set up the build agent (next section)
+4. **New Item → Freestyle project** `seed-job`
    - Source Code Management: Git → this repo, branch `*/main`
    - Build step: **Process Job DSLs** → *Look on Filesystem* → `jenkins/jobs.groovy`
-4. Run `seed-job` (approve the script under *Manage Jenkins → In-process Script Approval* if asked)
-5. Run **0-ci-pipeline** (after that it runs automatically: it polls `main` every 5 minutes)
+5. Run `seed-job` (approve the script under *Manage Jenkins → In-process Script Approval* if asked)
+6. Run **0-ci-pipeline** (after that it runs automatically: it polls `main` every 5 minutes)
+
+### Build agent (no builds on the controller)
+Every pipeline runs on an agent with the label **`docker`**; the controller runs no builds.
+The controller keeps no Docker access, so a compromised build cannot take over Jenkins itself
+(its credentials, job configs and secrets).
+
+No extra VM is needed: the agent runs on the same machine, under its own Linux user.
+
+1. **Manage Jenkins → Nodes → New Node** `docker-agent-1`, *Permanent Agent*:
+   label `docker`, 2 executors, remote root `/home/jenkins-agent/agent`,
+   *Launch agent by connecting it to the controller*.
+2. **Manage Jenkins → Nodes → Built-In Node → Configure**: *Number of executors* = **0**
+   (the seed job then also runs on the agent).
+3. In WSL, from the repo root:
+   ```bash
+   sudo ./jenkins/setup-agent.sh
+   ```
+   It creates the `jenkins-agent` user, gives **it** the `docker` group, removes `jenkins` (the
+   controller) from that group, and runs the agent as a systemd service (`jenkins-agent`). It asks for
+   the secret shown on the node's page (hidden input) and keeps it only in
+   `/home/jenkins-agent/.agent-secret` (mode 600), never in git.
+
+`0-ci-pipeline` has no top-level agent (`agent none`): it takes an agent only for a moment to
+resolve the commit, and does not hold an executor while it waits for the four parallel builds,
+so it cannot deadlock a small agent.
+
+The agent's `docker` group is still root-equivalent **on the agent**; with the agent on the same
+machine, that is also the controller's host, so here the separation is architectural (builds outside
+the controller's process, user and home directory) rather than a hard security boundary. In production the agents would
+be ephemeral (a fresh VM or Kubernetes pod per build) and images would be built without a Docker
+daemon (Kaniko / BuildKit rootless).
 
 ### Jobs created by the seed job
 | Job | Jenkinsfile | What it does |
 |---|---|---|
-| **0-ci-pipeline** | `Jenkinsfile.ci` | Entry point. Polls `main`, runs jobs 1, 2, 4, 5 **in parallel**, then job 3 with the exact tags jobs 1 and 2 built |
+| **0-ci-pipeline** | `Jenkinsfile.ci` | Entry point. Polls `main`, resolves the commit once, runs jobs 1, 2, 4, 5 **in parallel** on that commit, then job 3 with the resulting tag |
 | **1-build-flask-app** | `Jenkinsfile.build` | hadolint → build → Trivy scan → push `<repo>/flask-app:<sha>` |
 | **2-build-nginx-proxy** | `Jenkinsfile.build` | Same for `<repo>/nginx-proxy:<sha>` (default Nginx image, modified to run as non-root + proxy config) |
 | **3-run-and-verify** | `Jenkinsfile.run` | Runs socket-proxy + Flask + Nginx on a private network, exposes Nginx **only on 127.0.0.1**, sends a request and verifies it |
@@ -83,8 +112,14 @@ Every pipeline has a timeout, timestamps, build-log rotation and `disableConcurr
 4. **Push** – `docker login --password-stdin` into a **per-build** `DOCKER_CONFIG`
    directory, so parallel jobs never share or overwrite each other's Docker Hub login
 
-**Job 3 parameters:** `APP_TAG`, `NGINX_TAG` (filled in by 0-ci-pipeline; when running job 3
-by hand, copy them from the build descriptions of jobs 1 and 2), `KEEP_RUNNING` (leave the
+**One commit per CI run:** 0-ci-pipeline reads the HEAD of `main` once and passes it as
+`COMMIT_SHA` to jobs 1, 2, 4 and 5, which check out exactly that commit. All four images therefore
+get the same tag, even if a new commit is pushed while the run is in progress, and 0-ci-pipeline
+fails if any job reports a different tag. Run by hand with `COMMIT_SHA` empty, a build job builds the
+HEAD of `main`.
+
+**Job 3 parameters:** `IMAGE_TAG` (filled in by 0-ci-pipeline; when running job 3 by hand, copy it
+from the description of the last 0-ci-pipeline build), `KEEP_RUNNING` (leave the
 containers up for a demo; the URL is printed in the log).
 
 Job 3 uses per-build container/network names (suffix `BUILD_NUMBER`) and lets Docker choose a
@@ -227,9 +262,9 @@ kubectl port-forward svc/rabbitmq 15672:15672
   mounted read-only and only `CONTAINERS=1` enabled: `GET /containers/...` is allowed, and every write
   (`POST`, `DELETE`, exec, ...) returns 403. The Flask app reaches it with `DOCKER_HOST=tcp://docker-proxy:2375`
   inside the private network; the proxy publishes no port.
-- **Jenkins and Docker:** the `jenkins` user is in the `docker` group, which is root-equivalent on that
-  host. That is acceptable for a single-user demo machine; in production builds would run on isolated
-  agents (ephemeral VMs/pods, rootless Docker or Kaniko/BuildKit).
+- **Jenkins and Docker:** builds run only on the `docker`-labelled agent; the controller has 0 executors
+  and no Docker access. The agent user is in the `docker` group (root-equivalent on the agent); in
+  production the agents would be ephemeral (VMs/pods per build) using Kaniko or rootless BuildKit.
 - **Network exposure:** only Nginx is published, and only on `127.0.0.1`. In K8s, NetworkPolicies deny all
   ingress by default; RabbitMQ AMQP accepts only the producer, the consumer and the KEDA operator.
   (Calico enforces them. The default minikube CNI, kindnet, ignores NetworkPolicies.)
@@ -240,10 +275,10 @@ kubectl port-forward svc/rabbitmq 15672:15672
 - **Secrets:** no credentials are stored in git. The Docker Hub token lives in Jenkins Credentials, and the
   RabbitMQ password is generated at setup time and stored only as a Kubernetes Secret. In production the
   Secret would be encrypted/managed (e.g. Sealed Secrets or a secret manager) and access restricted with RBAC.
-  - **Note:** early commits of this repo (`1719b89`, removed in `3cbe322`) contained a hardcoded demo
-    password in a Secret manifest. It was never used outside a local minikube and is no
-    longer valid: the password is now random per cluster. The history was not rewritten, so the old
-    value is still visible there.
+  - **Note:** an early commit (`dd31a74`, file removed in `c1d7736`) contained a hardcoded demo
+    password in a Secret manifest. It was never used outside a local minikube and is no longer valid
+    (the password is now random per cluster). The history was rewritten with `git filter-repo
+    --replace-text`, so the value now reads `REDACTED` in every commit.
   - To prevent this from happening again, commits are scanned with **gitleaks** (`.gitleaks.toml` adds rules
     for AMQP URLs and RabbitMQ passwords, which the default rules miss):
     ```bash

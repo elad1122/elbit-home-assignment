@@ -13,12 +13,13 @@ def imageJob = { String name, String image, String context, String desc ->
         [type: 'string', name: 'IMAGE_NAME',  value: image,   desc: 'Docker Hub repository name'],
         [type: 'string', name: 'CONTEXT_DIR', value: context, desc: 'Docker build context in this repo'],
         [type: 'string', name: 'VERSION',     value: '',      desc: 'Optional extra semver tag, e.g. 1.1.0 (the git SHA tag is always pushed)'],
+        [type: 'string', name: 'COMMIT_SHA',  value: '',      desc: 'Commit to build (set by 0-ci-pipeline). Empty = HEAD of main'],
     ]]
 }
 
 def jobs = [
     [name: '0-ci-pipeline', script: 'jenkins/Jenkinsfile.ci', pollScm: 'H/5 * * * *',
-     desc: 'Entry point (polls main): builds all images in parallel, then runs 3-run-and-verify with the exact tags built',
+     desc: 'Entry point (polls main): builds all images in parallel from one commit, then runs 3-run-and-verify with that tag',
      params: []],
 
     imageJob('1-build-flask-app', 'flask-app', 'app',
@@ -30,8 +31,7 @@ def jobs = [
      desc: 'Run both containers, expose Nginx on localhost only, and verify with a request',
      params: [
         repoParam,
-        [type: 'string', name: 'APP_TAG',   value: '', desc: 'flask-app image tag (git short SHA from job 1)'],
-        [type: 'string', name: 'NGINX_TAG', value: '', desc: 'nginx-proxy image tag (git short SHA from job 2)'],
+        [type: 'string', name: 'IMAGE_TAG', value: '', desc: 'Tag of flask-app and nginx-proxy (git short SHA; both are built from the same commit)'],
         [type: 'bool',   name: 'KEEP_RUNNING', value: false, desc: 'Leave containers running after the test (for a demo)'],
      ]],
 
