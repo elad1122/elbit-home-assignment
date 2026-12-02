@@ -5,7 +5,7 @@ title = "elbit-home-assignment secret scanning"
 useDefault = true
 
 # The default rules do not catch low-entropy passwords inside connection strings
-# or Kubernetes Secret manifests, which is exactly what leaked here before.
+# or Kubernetes Secret manifests, which is exactly what this project uses.
 [[rules]]
 id = "amqp-url-with-password"
 description = "AMQP connection string with an inline password"

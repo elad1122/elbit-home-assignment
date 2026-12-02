@@ -286,11 +286,7 @@ kubectl port-forward svc/rabbitmq 15672:15672
 - **Secrets:** no credentials are stored in git. The Docker Hub token lives in Jenkins Credentials, and the
   RabbitMQ password is generated at setup time and stored only as a Kubernetes Secret. In production the
   Secret would be encrypted/managed (e.g. Sealed Secrets or a secret manager) and access restricted with RBAC.
-  - **Note:** an early commit (`dd31a74`, file removed in `c1d7736`) contained a hardcoded demo
-    password in a Secret manifest. It was never used outside a local minikube and is no longer valid
-    (the password is now random per cluster). The history was rewritten with `git filter-repo
-    --replace-text`, so the value now reads `REDACTED` in every commit.
-  - To prevent this from happening again, commits are scanned with **gitleaks** (`.gitleaks.toml` adds rules
+  - As an extra safeguard, commits are scanned for secrets with **gitleaks** (`.gitleaks.toml` adds rules
     for AMQP URLs and RabbitMQ passwords, which the default rules miss):
     ```bash
     pip install pre-commit && pre-commit install          # scan every commit
