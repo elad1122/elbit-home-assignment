@@ -130,8 +130,8 @@ earlier runs are found by label and removed at the start of the next run.
 ```
                               app-net-<build>
  127.0.0.1:<port> ┌─────────────┐   ┌─────────────┐   ┌──────────────┐
- ────────────────►│ nginx-proxy │──►│  flask-app  │──►│ docker-proxy │──► /var/run/docker.sock (:ro)
-                  │  uid 101    │   │  uid 10001  │   │ GET /containers only
+ ────────────────►│ nginx-proxy │──►│  flask-app  │──►│ docker-proxy │──► /var/run/docker.sock
+                  │  uid 101    │   │  uid 10001  │   │ GET /containers/* only
                   └─────────────┘   └─────────────┘   └──────────────┘
    adds X-Source-IP / X-Real-IP /
    X-Forwarded-For headers
@@ -258,10 +258,21 @@ kubectl port-forward svc/rabbitmq 15672:15672
 - **Non-root containers:** Flask/producer/consumer run as uid 10001, Nginx as uid 101, RabbitMQ as uid 999.
   App containers run with a read-only root filesystem, all Linux capabilities dropped and `no-new-privileges`.
 - **Docker socket access:** the Flask app does **not** mount `docker.sock`. Job 3 runs
-  [`tecnativa/docker-socket-proxy`](https://github.com/Tecnativa/docker-socket-proxy) with the socket
-  mounted read-only and only `CONTAINERS=1` enabled: `GET /containers/...` is allowed, and every write
-  (`POST`, `DELETE`, exec, ...) returns 403. The Flask app reaches it with `DOCKER_HOST=tcp://docker-proxy:2375`
-  inside the private network; the proxy publishes no port.
+  [`tecnativa/docker-socket-proxy`](https://github.com/Tecnativa/docker-socket-proxy) with only
+  `CONTAINERS=1` enabled: `GET /containers/...` is allowed, and every write (`POST`, `DELETE`, exec, ...)
+  returns 403. The Flask app reaches it with `DOCKER_HOST=tcp://docker-proxy:2375` inside the private
+  network; the proxy publishes no port.
+  - **The proxy is the security boundary, not the `:ro` mount.** A read-only bind mount only stops the
+    socket *file* from being changed or deleted; a process can still connect to it and send any Docker API
+    call (including `docker run --privileged`, i.e. root on the host). Only the proxy container gets the
+    socket, and only its request filtering limits what can be done through it.
+  - **Known limitation:** `CONTAINERS=1` allows every `GET` under `/containers`, not just the list the app
+    needs (`/containers/json`). That includes inspect (`/containers/{id}/json`, which shows the
+    environment variables of every container on the host), `/logs`, and `/archive` / `/export`
+    (reading files from other containers). Only the Flask container can reach the proxy, and the app does
+    not turn user input into Docker API calls, so this is exposed only if the Flask container itself is
+    compromised. In production a stricter proxy rule would allow only `GET /containers/json` and return 403
+    for everything else.
 - **Jenkins and Docker:** builds run only on the `docker`-labelled agent; the controller has 0 executors
   and no Docker access. The agent user is in the `docker` group (root-equivalent on the agent); in
   production the agents would be ephemeral (VMs/pods per build) using Kaniko or rootless BuildKit.
